@@ -1,0 +1,64 @@
+{{- range .Values.loads }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: sb-{{ .name }}
+  namespace: {{ include "sb.ns" $ | quote }}
+  labels:
+    app: sb-orchestrator
+    sb/load: {{ .name | quote }}
+spec:
+  schedule: {{ .schedule | quote }}
+  concurrencyPolicy: {{ default $.Values.defaults.cronjob.concurrencyPolicy .concurrencyPolicy | quote }}
+  successfulJobsHistoryLimit: {{ default $.Values.defaults.cronjob.successfulJobsHistoryLimit .successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ default $.Values.defaults.cronjob.failedJobsHistoryLimit .failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      backoffLimit: {{ default $.Values.defaults.cronjob.backoffLimit .backoffLimit }}
+      template:
+        metadata:
+          labels:
+            app: sb-orchestrator
+            sb/load: {{ .name | quote }}
+        spec:
+          serviceAccountName: {{ $.Values.serviceAccount.name | quote }}
+          restartPolicy: Never
+          containers:
+            - name: orchestrator
+              image: {{ $.Values.images.orchestrator | quote }}
+              imagePullPolicy: IfNotPresent
+              command: ["/usr/bin/env","bash","-lc"]
+              args:
+                - |
+                  set -euo pipefail
+                  exec bash /code/run.sh
+              env:
+                - name: CONFIG_FILE
+                  value: /config/config.sh
+              volumeMounts:
+                - name: config
+                  mountPath: /config
+                  readOnly: true
+                - name: code
+                  mountPath: /code
+                  readOnly: true
+{{- if $.Values.resultsPvc.enabled }}
+                - name: results
+                  mountPath: {{ $.Values.resultsPvc.mountPath | quote }}
+{{- end }}
+          volumes:
+            - name: config
+              configMap:
+                name: sb-config-{{ .name }}
+                defaultMode: 0444
+            - name: code
+              configMap:
+                name: sb-code
+                defaultMode: 0444
+{{- if $.Values.resultsPvc.enabled }}
+            - name: results
+              persistentVolumeClaim:
+                claimName: {{ $.Values.resultsPvc.name | quote }}
+{{- end }}
+---
+{{- end }}

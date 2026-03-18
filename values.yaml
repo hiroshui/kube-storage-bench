@@ -1,0 +1,144 @@
+# IMPORTANT:
+# Helm cannot create the namespace "early enough" when you install into it (-n).
+# Recommended:
+#   helm upgrade --install kube-storage-bench . -n storage-bench --create-namespace
+# and set namespace.create=false (default below), OR create the namespace via GitOps/Ansible.
+namespace:
+  create: false
+  name: storage-bench
+
+rbac:
+  create: true
+  namespaceManagement:
+    # Only needed if allowNamespaceManagement=true in defaults AND you want the orchestrator to create namespaces.
+    enabled: false
+
+serviceAccount:
+  name: sb-orchestrator
+
+images:
+  orchestrator: registry.redhat.io/openshift4/ose-cli:latest
+  fio: quay.io/cloud-bulldozer/fio:latest
+
+resultsPvc:
+  enabled: true
+  name: sb-results-pvc
+  storageClassName: <STORAGE_CLASS>
+  accessModes:
+    - ReadWriteMany
+  size: 5Gi
+  mountPath: /results
+  baseDir: sb
+  deleteFilesAfterConfigMap: false
+
+defaults:
+  retention: 7                     # Retention in days for ConfigMaps-Results
+  allowNamespaceManagement: false
+  executionMode: parallel           # serial|parallel
+  jobTtlSecondsAfterFinished: 3600  # 0 disables (doesn't delete PVCs)
+  maxConcurrentJobs: 10             # if executionMode is "parallel", we start per loader-job only this amount of worker-jobs
+
+  cronjob:
+    concurrencyPolicy: Forbid
+    successfulJobsHistoryLimit: 1
+    failedJobsHistoryLimit: 3
+    backoffLimit: 0
+
+  pvc:
+    size: 20Gi
+    accessMode: ReadWriteMany
+    storageRequestsKey: storage
+
+  fio:
+    runtimeSeconds: 360
+    rampTimeSeconds: 10
+    size: 20Gi
+    ioengine: libaio
+    direct: "1"
+    timeBased: "1"
+    groupReporting: "1"
+    threadsDefault: 4
+    iodepthDefault: 32
+
+# Define any number of loads. Each load becomes:
+# - a CronJob sb-<name>
+# - a ConfigMap sb-config-<name> containing STORAGE_CLASSES, PROFILES, and scheduling knobs
+#
+# Tip: schedule offsets (0/20/40) reduce overlap between different load types.
+loads:
+  - name: throughput
+    schedule: "0 */6 * * *"
+    maxConcurrentJobs: 6
+    # Optional: pin worker pods to a node pool (labels), e.g. dedicated benchmark clients
+    workerNodeSelector: {}
+      #node-role.kubernetes.io/storage-bench: ""
+    storageClasses:
+      - <STORAGE_CLASS_A>
+      - <STORAGE_CLASS_B>
+    profiles:
+      - name: seqread-1m
+        rw: read
+        bs: 1m
+        iodepth: "8"
+        numjobs: "1"
+        extraArgs: ""
+      - name: seqwrite-1m
+        rw: write
+        bs: 1m
+        iodepth: "8"
+        numjobs: "1"
+        extraArgs: ""
+      - name: seqread-4m
+        rw: read
+        bs: 4m
+        iodepth: "8"
+        numjobs: "1"
+        extraArgs: ""
+      - name: seqwrite-4m
+        rw: write
+        bs: 4m
+        iodepth: "8"
+        numjobs: "1"
+        extraArgs: ""
+
+  - name: iops
+    schedule: "20 */6 * * *"
+    maxConcurrentJobs: 10
+    workerNodeSelector: {}
+    storageClasses:
+      - <STORAGE_CLASS_A>
+      - <STORAGE_CLASS_B>
+    profiles:
+      - name: randread-4k
+        rw: randread
+        bs: 4k
+        iodepth: "32"
+        numjobs: "8"
+        extraArgs: ""
+      - name: randwrite-4k
+        rw: randwrite
+        bs: 4k
+        iodepth: "32"
+        numjobs: "8"
+        extraArgs: ""
+
+  - name: latency
+    schedule: "40 */6 * * *"
+    maxConcurrentJobs: 4
+    workerNodeSelector: {}
+    storageClasses:
+      - <STORAGE_CLASS_A>
+      - <STORAGE_CLASS_B>
+    profiles:
+      - name: randread-4k-lat
+        rw: randread
+        bs: 4k
+        iodepth: "1"
+        numjobs: "1"
+        extraArgs: ""
+      - name: randwrite-4k-lat
+        rw: randwrite
+        bs: 4k
+        iodepth: "1"
+        numjobs: "1"
+        extraArgs: ""

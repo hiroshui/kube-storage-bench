@@ -1,0 +1,18 @@
+{{- if .Values.resultsPvc.enabled }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ .Values.resultsPvc.name | quote }}
+  namespace: {{ include "sb.ns" . | quote }}
+  labels:
+    app: sb-results
+spec:
+  accessModes:
+{{- range .Values.resultsPvc.accessModes }}
+    - {{ . | quote }}
+{{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.resultsPvc.size | quote }}
+  storageClassName: {{ .Values.resultsPvc.storageClassName | quote }}
+{{- end }}

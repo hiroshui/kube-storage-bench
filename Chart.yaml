@@ -1,0 +1,6 @@
+apiVersion: v2
+name: kube-storage-bench
+description: Storage benchmark orchestrator for Kubernetes/OpenShift using fio (multi-load CronJobs)
+type: application
+version: 0.2.0
+appVersion: "0.2.0"

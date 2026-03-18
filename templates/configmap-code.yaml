@@ -1,0 +1,473 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sb-code
+  namespace: {{ include "sb.ns" . | quote }}
+  labels:
+    app: sb-code
+data:
+  run.sh: |
+    #!/usr/bin/env bash
+    set -euo pipefail
+    
+    # ------------------------------------------------------------------------------
+    # kube-storage-bench orchestrator (bash)
+    # - Reads /config/config.sh (load-specific)
+    # - Creates worker PVC+Job per (StorageClass x Profile)
+    # - Workers write fio.json + meta.json to shared results PVC
+    # - Orchestrator reads results from mounted results PVC and creates:
+    #     * Result CM per testcase: sb-res-<load>-<run>-<case>
+    #     * Run index CM: sb-run-<load>-<run>
+    # ------------------------------------------------------------------------------
+    
+    CONFIG_FILE="${CONFIG_FILE:-/config/config.sh}"
+    if [[ ! -f "${CONFIG_FILE}" ]]; then
+      echo "ERROR: Config file not found: ${CONFIG_FILE}"
+      exit 1
+    fi
+    
+    # shellcheck disable=SC1090
+    source "${CONFIG_FILE}"
+    
+    NS="${BENCH_NAMESPACE}"
+    NOW_UTC="$(date -u +%Y%m%d-%H%M%S)"
+    RUN_ID="${NOW_UTC}"
+    
+    LOAD_NAME="${LOAD_NAME:-default}"
+    EXECUTION_MODE="${EXECUTION_MODE:-parallel}"
+    MAX_CONCURRENT_JOBS="${MAX_CONCURRENT_JOBS:-1}"
+    WORKER_NODE_SELECTOR="${WORKER_NODE_SELECTOR:-}"
+    
+    kube_ns() { kubectl -n "${NS}" "$@"; }
+    kube() { kubectl "$@"; }
+    
+    slugify() {
+      echo "$1" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g' | sed -E 's/^-+//; s/-+$//'
+    }
+    
+    short_hash() {
+      # prints 8 hex chars
+      printf "%s" "$1" | sha256sum | awk '{print substr($1,1,8)}'
+    }
+    
+    ensure_results_pvc() {
+      if ! kube_ns get pvc "${RESULTS_PVC_NAME}" >/dev/null 2>&1; then
+        echo "ERROR: Results PVC not found in namespace ${NS}: ${RESULTS_PVC_NAME}"
+        exit 22
+      fi
+    }
+    
+    count_active_workers() {
+      kube_ns get pods -l "app=sb-worker,sb/run-id=${RUN_ID}" \
+        -o jsonpath='{range .items[*]}{.status.phase}{"\n"}{end}' 2>/dev/null | \
+        awk '$1=="Pending" || $1=="Running" {c++} END{print c+0}'
+    }
+    
+    wait_for_job_done() {
+      local job_name="$1"
+      local timeout_sec="${2:-1800}"
+      local start now complete failed
+      start="$(date +%s)"
+      while true; do
+        complete="$(kube_ns get job "${job_name}" -o jsonpath='{.status.conditions[?(@.type=="Complete")].status}' 2>/dev/null || true)"
+        failed="$(kube_ns get job "${job_name}" -o jsonpath='{.status.conditions[?(@.type=="Failed")].status}' 2>/dev/null || true)"
+        if [[ "${complete}" == "True" ]]; then return 0; fi
+        if [[ "${failed}" == "True" ]]; then return 2; fi
+        now="$(date +%s)"
+        if (( now - start > timeout_sec )); then return 1; fi
+        sleep 3
+      done
+    }
+    
+    get_job_pod() {
+      local job_name="$1"
+      kube_ns get pods -l job-name="${job_name}" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true
+    }
+    
+    cleanup_job_and_pvc() {
+      local job_name="$1"
+      local pvc_name="$2"
+      kube_ns delete job "${job_name}" --ignore-not-found=true >/dev/null
+      kube_ns delete pvc "${pvc_name}" --ignore-not-found=true >/dev/null
+    }
+
+    cleanup_configmaps() {
+      local cm_retention="$1"
+
+      # 24hours x 60minutes x 60seconds x days (retention)
+      local retention_secs=$((24 * 60 * 60 * ${cm_retention}))
+
+      echo -n "Try to get ConfigMaps older than $cm_retention days."
+
+      # Get ConfigMaps with sb-run or sb-result and clean them older than retention (in days)
+      kube_ns get cm -l "app in (sb-run,sb-result)" -o jsonpath="{range .items[*]}{.metadata.name} {.metadata.creationTimestamp}{'\n'}{end}" |\
+      while read cm_name cm_creation_time; do
+          cm_creation_time_epoch=$(date +%s -d "$cm_creation_time");
+          current_time_epoch=$(date +%s) ;
+          
+          if [ $((current_time_epoch - cm_creation_time_epoch)) -gt ${retention_secs} ];then
+              echo "$cm_name is older than ${cm_retention} days. Will clean it now:";
+              kube_ns delete cm $cm_name
+          fi ;
+      done
+    }
+    
+    render_node_selector_yaml() {
+      # args: indent selector_csv
+      local indent="$1"
+      local sel="${2:-}"
+      [[ -n "${sel}" ]] || return 0
+    
+      local indent2="${indent}  "
+      echo "${indent}nodeSelector:"
+      IFS=',' read -ra pairs <<< "${sel}"
+      for p in "${pairs[@]}"; do
+        [[ -n "${p}" ]] || continue
+        local k="${p%%=*}"
+        local v="${p#*=}"
+        # trim spaces
+        k="$(echo -n "${k}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+        v="$(echo -n "${v}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+        [[ -n "${k}" ]] || continue
+        v="${v//\"/\\\"}"
+        echo "${indent2}${k}: \"${v}\""
+      done
+    }
+    
+    # ------------------------------------------------------------------------------
+    # Validate basics
+    # ------------------------------------------------------------------------------
+    if [[ "${EXECUTION_MODE}" != "serial" && "${EXECUTION_MODE}" != "parallel" ]]; then
+      echo "ERROR: EXECUTION_MODE must be serial|parallel, got: ${EXECUTION_MODE}"
+      exit 21
+    fi
+    
+    ensure_results_pvc
+    
+    SUMMARY_FILE="/tmp/sb-summary-${LOAD_NAME}-${RUN_ID}.txt"
+    RESULTS_INDEX_FILE="/tmp/sb-results-${LOAD_NAME}-${RUN_ID}.tsv"
+    : > "${SUMMARY_FILE}"
+    : > "${RESULTS_INDEX_FILE}"
+    
+    echo "Load: ${LOAD_NAME}" | tee -a "${SUMMARY_FILE}"
+    echo "Run: ${RUN_ID} (namespace: ${NS})" | tee -a "${SUMMARY_FILE}"
+    echo "Mode: ${EXECUTION_MODE}" | tee -a "${SUMMARY_FILE}"
+    echo "Max concurrent worker pods: ${MAX_CONCURRENT_JOBS}" | tee -a "${SUMMARY_FILE}"
+    echo "Worker nodeSelector (default): ${WORKER_NODE_SELECTOR}" | tee -a "${SUMMARY_FILE}"
+    echo "StorageClasses: ${STORAGE_CLASSES[*]}" | tee -a "${SUMMARY_FILE}"
+    echo "Profiles:" | tee -a "${SUMMARY_FILE}"
+    for p in "${PROFILES[@]}"; do echo "  - ${p}" | tee -a "${SUMMARY_FILE}"; done
+    echo "" | tee -a "${SUMMARY_FILE}"
+    
+    # Put results in /results/<base>/<load>/<run>/...
+    RUN_RESULTS_DIR="${RESULTS_MOUNT_PATH}/${RESULTS_BASE_DIR}/${LOAD_NAME}/${RUN_ID}"
+    mkdir -p "${RUN_RESULTS_DIR}"
+    
+    declare -a ALL_JOBS=()
+    declare -a ALL_PVCS=()
+    declare -A JOB_TO_SC=()
+    declare -A JOB_TO_PROFILE=()
+    declare -A JOB_TO_CASE=()
+    declare -A JOB_TO_SC_SLUG=()
+    declare -A JOB_TO_PROF_SLUG=()
+    declare -A JOB_TO_NODESEL=()
+    
+    create_worker_result_cm() {
+      local cm_name="$1"
+      local fio_json_file="$2"
+      local meta_json_file="$3"
+      local sc_slug="$4"
+      local prof_slug="$5"
+    
+      kube_ns create configmap "${cm_name}" \
+        --from-file=fio.json="${fio_json_file}" \
+        --from-file=meta.json="${meta_json_file}" \
+        --dry-run=client -o yaml | kube_ns apply -f -
+    
+      kube_ns label configmap "${cm_name}" --overwrite \
+        app=sb-result \
+        "sb/run-id=${RUN_ID}" \
+        "sb/load=${LOAD_NAME}" \
+        "sb/storageclass=${sc_slug}" \
+        "sb/profile=${prof_slug}" >/dev/null
+    }
+    
+    create_run_index_cm() {
+      local run_cm="sb-run-${LOAD_NAME}-${RUN_ID}"
+    
+      kube_ns create configmap "${run_cm}" \
+        --from-literal=run_id="${RUN_ID}" \
+        --from-literal=load="${LOAD_NAME}" \
+        --from-literal=created_utc="${NOW_UTC}" \
+        --from-literal=namespace="${NS}" \
+        --from-literal=execution_mode="${EXECUTION_MODE}" \
+        --from-file=summary.txt="${SUMMARY_FILE}" \
+        --from-file=results.tsv="${RESULTS_INDEX_FILE}" \
+        --from-file=config.sh="${CONFIG_FILE}" \
+        --dry-run=client -o yaml | kube_ns apply -f -
+    
+      kube_ns label configmap "${run_cm}" --overwrite \
+        app=sb-run \
+        "sb/run-id=${RUN_ID}" \
+        "sb/load=${LOAD_NAME}" >/dev/null
+    
+      echo "Run index ConfigMap: ${run_cm}" | tee -a "${SUMMARY_FILE}"
+    }
+    
+    build_case_id() {
+      local sc_slug="$1"
+      local prof_slug="$2"
+      echo "$(short_hash "${LOAD_NAME}-${RUN_ID}-${sc_slug}-${prof_slug}")"
+    }
+    
+    build_pvc_name() { echo "sb-pvc-${RUN_ID}-$1"; }
+    build_job_name() { echo "sb-job-${RUN_ID}-$1"; }
+    
+    submit_one() {
+      local sc="$1"
+      local prof_name="$2"
+      local prof_rw="$3"
+      local prof_bs="$4"
+      local prof_iodepth="$5"
+      local prof_numjobs="$6"
+      local prof_extra="$7"
+      local prof_nodesel_csv="$8"
+    
+      local sc_slug prof_slug case_id pvc_name job_name ttl_line
+      sc_slug="$(slugify "${sc}")"
+      prof_slug="$(slugify "${prof_name}")"
+      case_id="$(build_case_id "${sc_slug}" "${prof_slug}")"
+      pvc_name="$(build_pvc_name "${case_id}")"
+      job_name="$(build_job_name "${case_id}")"
+    
+      local eff_iodepth="${prof_iodepth:-}"
+      local eff_numjobs="${prof_numjobs:-}"
+      if [[ -z "${eff_iodepth}" ]]; then eff_iodepth="${FIO_IODEPTH_DEFAULT}"; fi
+      if [[ -z "${eff_numjobs}" ]]; then eff_numjobs="${FIO_THREADS_DEFAULT}"; fi
+    
+      # effective node selector: profile override OR load default
+      local eff_nodesel="${WORKER_NODE_SELECTOR}"
+      if [[ -n "${prof_nodesel_csv:-}" ]]; then
+        eff_nodesel="${prof_nodesel_csv}"
+      fi
+    
+      local node_selector_yaml=""
+      node_selector_yaml="$(render_node_selector_yaml "      " "${eff_nodesel}" || true)"
+      if [[ -n "${node_selector_yaml}" ]]; then
+        node_selector_yaml="${node_selector_yaml}"$'\n'
+      fi
+    
+      if [[ "${EXECUTION_MODE}" == "parallel" ]]; then
+        while true; do
+          local active
+          active="$(count_active_workers)"
+          if (( active < MAX_CONCURRENT_JOBS )); then break; fi
+          echo "Concurrency cap reached (active_worker_pods=${active}/${MAX_CONCURRENT_JOBS}) - waiting..." | tee -a "${SUMMARY_FILE}"
+          sleep 5
+        done
+      fi
+    
+      echo "Submitting: sc=${sc} profile=${prof_name} case=${case_id} job=${job_name} pvc=${pvc_name} nodeSelector='${eff_nodesel}'" | tee -a "${SUMMARY_FILE}"
+    
+      # Benchmark PVC
+      cat <<EOF | kube_ns apply -f -
+    apiVersion: v1
+    kind: PersistentVolumeClaim
+    metadata:
+      name: ${pvc_name}
+      labels:
+        app: sb-worker
+        sb/run-id: "${RUN_ID}"
+        sb/load: "${LOAD_NAME}"
+        sb/case: "${case_id}"
+    spec:
+      accessModes:
+        - ${PVC_ACCESS_MODE}
+      resources:
+        requests:
+          ${PVC_STORAGE_REQUESTS_KEY}: ${PVC_SIZE}
+      storageClassName: ${sc}
+    EOF
+    
+      ttl_line=""
+      if [[ "${JOB_TTL_SECONDS_AFTER_FINISHED:-0}" != "0" ]]; then
+        ttl_line="ttlSecondsAfterFinished: ${JOB_TTL_SECONDS_AFTER_FINISHED}"
+      fi
+    
+      # Worker Job
+      cat <<EOF | kube_ns apply -f -
+    apiVersion: batch/v1
+    kind: Job
+    metadata:
+      name: ${job_name}
+      labels:
+        app: sb-worker
+        sb/run-id: "${RUN_ID}"
+        sb/load: "${LOAD_NAME}"
+        sb/case: "${case_id}"
+    spec:
+      ${ttl_line}
+      backoffLimit: 1
+      template:
+        metadata:
+          labels:
+            app: sb-worker
+            sb/run-id: "${RUN_ID}"
+            sb/load: "${LOAD_NAME}"
+            sb/case: "${case_id}"
+        spec:
+    ${node_selector_yaml}
+          restartPolicy: Never
+          containers:
+            - name: fio
+              image: ${FIO_IMAGE}
+              imagePullPolicy: IfNotPresent
+              workingDir: /mnt/test
+              command: ["/usr/bin/env","bash","-lc"]
+              args:
+                - |
+                  set -euo pipefail
+                  mkdir -p /mnt/test/fio
+                  out_dir="${RESULTS_MOUNT_PATH}/${RESULTS_BASE_DIR}/${LOAD_NAME}/${RUN_ID}/${case_id}"
+                  mkdir -p "\${out_dir}"
+
+                  echo -e "Starting fio for run ${RUN_ID} and ouptut to \${out_dir}."
+
+                  fio \
+                    --name="${prof_name}" \
+                    --filename=/mnt/test/fio/testfile \
+                    --rw="${prof_rw}" \
+                    --bs="${prof_bs}" \
+                    --iodepth="${eff_iodepth}" \
+                    --numjobs="${eff_numjobs}" \
+                    --size="${FIO_SIZE}" \
+                    --runtime="${FIO_RUNTIME_SECONDS}" \
+                    --ramp_time="${FIO_RAMP_TIME_SECONDS}" \
+                    --ioengine="${FIO_IOENGINE}" \
+                    --direct="${FIO_DIRECT}" \
+                    --time_based="${FIO_TIME_BASED}" \
+                    --group_reporting="${FIO_GROUP_REPORTING}" \
+                    --output-format=json \
+                    --output="\${out_dir}/fio.json" \
+                    ${prof_extra:-}
+
+                  echo -e "Result:"
+                  cat "\${out_dir}/fio.json" 
+
+                  ts="\$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                  printf '{"run_id":"%s","load":"%s","case":"%s","storageclass":"%s","profile":"%s","timestamp_utc":"%s"}\n' \
+                    "${RUN_ID}" "${LOAD_NAME}" "${case_id}" "${sc}" "${prof_name}" "\${ts}" > "\${out_dir}/meta.json"
+              volumeMounts:
+                - name: bench
+                  mountPath: /mnt/test
+                - name: results
+                  mountPath: ${RESULTS_MOUNT_PATH}
+          volumes:
+            - name: bench
+              persistentVolumeClaim:
+                claimName: ${pvc_name}
+            - name: results
+              persistentVolumeClaim:
+                claimName: ${RESULTS_PVC_NAME}
+    EOF
+    
+      ALL_JOBS+=("${job_name}")
+      ALL_PVCS+=("${pvc_name}")
+      JOB_TO_SC["${job_name}"]="${sc}"
+      JOB_TO_PROFILE["${job_name}"]="${prof_name}"
+      JOB_TO_CASE["${job_name}"]="${case_id}"
+      JOB_TO_SC_SLUG["${job_name}"]="${sc_slug}"
+      JOB_TO_PROF_SLUG["${job_name}"]="${prof_slug}"
+      JOB_TO_NODESEL["${job_name}"]="${eff_nodesel}"
+    }
+    
+    collect_one() {
+      local job_name="$1"
+      local sc prof status rc pod case_id sc_slug prof_slug result_cm
+      local fio_src meta_src fio_json_file meta_json_file nodesel
+    
+      sc="${JOB_TO_SC[${job_name}]}"
+      prof="${JOB_TO_PROFILE[${job_name}]}"
+      case_id="${JOB_TO_CASE[${job_name}]}"
+      sc_slug="${JOB_TO_SC_SLUG[${job_name}]}"
+      prof_slug="${JOB_TO_PROF_SLUG[${job_name}]}"
+      nodesel="${JOB_TO_NODESEL[${job_name}]}"
+    
+      result_cm="sb-res-${LOAD_NAME}-${RUN_ID}-${case_id}"
+    
+      if wait_for_job_done "${job_name}" 1800; then
+        status="Complete"
+      else
+        rc=$?
+        if [[ $rc -eq 2 ]]; then status="Failed"; else status="Timeout"; fi
+      fi
+    
+      pod="$(get_job_pod "${job_name}")"
+    
+      fio_src="${RUN_RESULTS_DIR}/${case_id}/fio.json"
+      meta_src="${RUN_RESULTS_DIR}/${case_id}/meta.json"
+      fio_json_file="/tmp/${result_cm}-fio.json"
+      meta_json_file="/tmp/${result_cm}-meta.json"
+    
+      if [[ -s "${fio_src}" ]]; then
+        cat "${fio_src}" > "${fio_json_file}"
+      else
+        printf '{"error":"fio_json_missing_in_results_pvc","run_id":"%s","load":"%s","case":"%s","job":"%s","pod":"%s","storageclass":"%s","profile":"%s","status":"%s"}\n' \
+          "${RUN_ID}" "${LOAD_NAME}" "${case_id}" "${job_name}" "${pod}" "${sc}" "${prof}" "${status}" > "${fio_json_file}"
+      fi
+    
+      if [[ -s "${meta_src}" ]]; then
+        cat "${meta_src}" > "${meta_json_file}"
+      else
+        printf '{"run_id":"%s","load":"%s","case":"%s","job":"%s","pod":"%s","storageclass":"%s","profile":"%s","status":"%s"}\n' \
+          "${RUN_ID}" "${LOAD_NAME}" "${case_id}" "${job_name}" "${pod}" "${sc}" "${prof}" "${status}" > "${meta_json_file}"
+      fi
+    
+      create_worker_result_cm "${result_cm}" "${fio_json_file}" "${meta_json_file}" "${sc_slug}" "${prof_slug}"
+    
+      printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+        "${LOAD_NAME}" "${sc}" "${prof}" "${status}" "${job_name}" "${pod}" "${case_id}" "${result_cm}" "${nodesel}" "${fio_src}" >> "${RESULTS_INDEX_FILE}"
+    
+      echo "Result: load=${LOAD_NAME} sc=${sc} profile=${prof} status=${status} case=${case_id} cm=${result_cm}" | tee -a "${SUMMARY_FILE}"
+    
+      if [[ "${RESULTS_DELETE_FILES_AFTER_CM:-false}" == "true" ]]; then
+        rm -f "${fio_src}" "${meta_src}" || true
+        rmdir "${RUN_RESULTS_DIR}/${case_id}" 2>/dev/null || true
+      fi
+    }
+    
+    # ------------------------------------------------------------------------------
+    # MAIN
+    # ------------------------------------------------------------------------------
+    for sc in "${STORAGE_CLASSES[@]}"; do
+      for profile in "${PROFILES[@]}"; do
+        IFS="|" read -r prof_name prof_rw prof_bs prof_iodepth prof_numjobs prof_extra prof_nodesel <<< "${profile}"
+        submit_one "${sc}" "${prof_name}" "${prof_rw}" "${prof_bs}" "${prof_iodepth:-}" "${prof_numjobs:-}" "${prof_extra:-}" "${prof_nodesel:-}"
+    
+        if [[ "${EXECUTION_MODE}" == "serial" ]]; then
+          last_job="${ALL_JOBS[-1]}"
+          last_pvc="${ALL_PVCS[-1]}"
+          collect_one "${last_job}"
+          cleanup_job_and_pvc "${last_job}" "${last_pvc}"
+          ALL_JOBS=()
+          ALL_PVCS=()
+        fi
+      done
+    done
+    
+    if [[ "${EXECUTION_MODE}" == "parallel" ]]; then
+      echo "Waiting for all jobs to complete: ${#ALL_JOBS[@]} jobs" | tee -a "${SUMMARY_FILE}"
+      for job in "${ALL_JOBS[@]}"; do
+        collect_one "${job}"
+      done
+    
+      echo "Cleaning up benchmark jobs/PVCs..." | tee -a "${SUMMARY_FILE}"
+      for i in "${!ALL_JOBS[@]}"; do
+        cleanup_job_and_pvc "${ALL_JOBS[$i]}" "${ALL_PVCS[$i]}"
+      done
+    fi
+    
+    cleanup_configmaps ${RETENTION}
+
+    create_run_index_cm
+    echo "Done." | tee -a "${SUMMARY_FILE}"

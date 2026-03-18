@@ -1,0 +1,75 @@
+{{- range .Values.loads }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sb-config-{{ .name }}
+  namespace: {{ include "sb.ns" $ | quote }}
+  labels:
+    app: sb-config
+    sb/load: {{ .name | quote }}
+data:
+  config.sh: |
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    # Namespace for all resources created by the orchestrator
+    BENCH_NAMESPACE="{{ include "sb.ns" $ }}"
+
+    # Results PVC mounted into orchestrator + workers
+    RESULTS_PVC_NAME="{{ $.Values.resultsPvc.name }}"
+    RESULTS_MOUNT_PATH="{{ $.Values.resultsPvc.mountPath }}"
+    RESULTS_BASE_DIR="{{ $.Values.resultsPvc.baseDir }}"
+    RESULTS_DELETE_FILES_AFTER_CM="{{ $.Values.resultsPvc.deleteFilesAfterConfigMap }}"
+
+    # Load name (labels + results path)
+    LOAD_NAME="{{ .name }}"
+
+    # Execution / concurrency
+    EXECUTION_MODE="{{ default $.Values.defaults.executionMode .executionMode }}"
+    MAX_CONCURRENT_JOBS="{{ default $.Values.defaults.maxConcurrentJobs .maxConcurrentJobs }}"
+
+    # Optional: node selector for worker pods (comma-separated key=value pairs)
+    # Example: "node-role.kubernetes.io/storage-bench=," (empty value allowed)
+    WORKER_NODE_SELECTOR="{{- $ns := default (dict) .workerNodeSelector -}}{{- range $k,$v := $ns -}}{{ $k }}={{ $v }},{{- end -}}"
+
+    # Benchmark PVC settings (per testcase)
+    PVC_SIZE="{{ $.Values.defaults.pvc.size }}"
+    PVC_ACCESS_MODE="{{ $.Values.defaults.pvc.accessMode }}"
+    PVC_STORAGE_REQUESTS_KEY="{{ $.Values.defaults.pvc.storageRequestsKey }}"
+
+    # Retention for Result-ConfigMaps
+    RETENTION="{{ $.Values.defaults.retention }}"
+
+    # Images
+    FIO_IMAGE="{{ $.Values.images.fio }}"
+
+    # Job TTL
+    JOB_TTL_SECONDS_AFTER_FINISHED="{{ $.Values.defaults.jobTtlSecondsAfterFinished }}"
+
+    # fio defaults
+    FIO_RUNTIME_SECONDS="{{ $.Values.defaults.fio.runtimeSeconds }}"
+    FIO_RAMP_TIME_SECONDS="{{ $.Values.defaults.fio.rampTimeSeconds }}"
+    FIO_SIZE="{{ $.Values.defaults.fio.size }}"
+    FIO_IOENGINE="{{ $.Values.defaults.fio.ioengine }}"
+    FIO_DIRECT="{{ $.Values.defaults.fio.direct }}"
+    FIO_TIME_BASED="{{ $.Values.defaults.fio.timeBased }}"
+    FIO_GROUP_REPORTING="{{ $.Values.defaults.fio.groupReporting }}"
+    FIO_THREADS_DEFAULT="{{ $.Values.defaults.fio.threadsDefault }}"
+    FIO_IODEPTH_DEFAULT="{{ $.Values.defaults.fio.iodepthDefault }}"
+
+    # StorageClasses for this load
+    STORAGE_CLASSES=(
+    {{- range .storageClasses }}
+      "{{ . }}"
+    {{- end }}
+    )
+
+    # Profiles for this load
+    # Format: name|rw|bs|iodepth|numjobs|extraArgs|nodeSelectorCSV
+    PROFILES=(
+    {{- range .profiles }}
+      "{{ .name }}|{{ .rw }}|{{ .bs }}|{{ default "" .iodepth }}|{{ default "" .numjobs }}|{{ default "" .extraArgs }}|{{ default "" .nodeSelector }}"
+    {{- end }}
+    )
+---
+{{- end }}
